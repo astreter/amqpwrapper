@@ -3,7 +3,10 @@ package amqpwrapper
 import (
 	"context"
 	"encoding/json"
+	"net/url"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/astreter/amqpwrapper/v2/otelamqp"
@@ -32,9 +35,10 @@ type RabbitChannel struct {
 	channel          *amqp.Channel
 	url              string
 	errorConnection  chan error
+	reconnectDone    chan struct{}
 	notifyConfirm    chan amqp.Confirmation
 	notifyReturn     chan amqp.Return
-	closed           bool
+	closed           atomic.Bool
 	consumers        map[string]consumer
 	reconnecting     bool
 	reconnectMutex   sync.RWMutex
@@ -89,24 +93,21 @@ func NewRabbitChannel(parentCtx context.Context, wg *sync.WaitGroup, cfg *Config
 		logrus.SetLevel(logrus.DebugLevel)
 	}
 
-	url := cfg.URL
-	logrus.Debug("RabbitMQ.URL: ", url)
-	if url == "" {
+	uri := cfg.URL
+	if uri == "" {
 		logrus.Info("RabbitMQ.URL not found, building from components")
-		url = "amqp://" + cfg.User + ":" + cfg.Password + "@" + cfg.Host + ":" + cfg.Port
-		if cfg.Vhost != "" {
-			url = url + cfg.Vhost
-		}
-		logrus.Debug("RabbitMQ.URL: ", url)
+		uri = "amqp://" + url.UserPassword(cfg.User, cfg.Password).String() + "@" + cfg.Host + ":" + cfg.Port + cfg.Vhost
 	}
+	logrus.Debug("RabbitMQ.URL: ", redactURL(uri))
 
 	ch.ctx = context.WithValue(parentCtx, "rabbitMQ channel ctx", nil)
-	ch.cancel = make(chan bool)
+	ch.cancel = make(chan bool, 1)
 	ch.waitGroup = wg
 	ch.consumers = make(map[string]consumer)
 	ch.reconnecting = false
-	ch.url = url
-	ch.errorConnection = make(chan error)
+	ch.url = uri
+	ch.errorConnection = make(chan error, 1)
+	ch.reconnectDone = make(chan struct{})
 	ch.confirmSendsMode = cfg.ConfirmSends
 	ch.tracer = otel.Tracer("amqpwrapper")
 
@@ -129,6 +130,17 @@ func NewRabbitChannel(parentCtx context.Context, wg *sync.WaitGroup, cfg *Config
 	go ch.reconnect()
 
 	return ch, nil
+}
+
+func redactURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || (u.User == nil && strings.Contains(raw, "@")) {
+		return "<unparsable URL>"
+	}
+	return u.Redacted()
 }
 
 func (ch *RabbitChannel) SetTracer(trace trace.Tracer) {
@@ -216,7 +228,7 @@ func (ch *RabbitChannel) publish(
 		attribute.String("message body", string(body)),
 	)
 
-	if ch.closed {
+	if ch.closed.Load() {
 		err = errors.New("rabbitMQ: failed to publish a message: connection is lost")
 		span.RecordError(err)
 		return err
@@ -469,7 +481,7 @@ func (ch *RabbitChannel) SetUpConsumer(
 func (ch *RabbitChannel) Close() {
 	if ch.IsAlive() {
 		logrus.Debug("Shutting down RabbitMQ client...")
-		ch.closed = true
+		ch.closed.Store(true)
 		_ = ch.channel.Close()
 		err := ch.conn.Close()
 		if err != nil {
@@ -543,27 +555,59 @@ func (ch *RabbitChannel) startNotifyCancelOrClosed() {
 	select {
 	case err := <-notifyCloseConn:
 		logrus.Info("attempting to reconnect to amqp server after connection close")
-		ch.errorConnection <- err
+		ch.notifyError(err)
 	case block := <-notifyBlockConn:
 		logrus.Errorf("Server hits a memory or disk alarm: %s", block.Reason)
-		ch.cancel <- true
+		ch.signalCancel()
 	case err := <-notifyCloseChan:
-		// If the connection close is triggered by the Server, a reconnection takes place
-		if err != nil && err.Server {
-			logrus.Info("attempting to reconnect to amqp server after channel close")
-			ch.errorConnection <- err
-		}
+		ch.handleChannelClose(err)
 	case err := <-notifyCancelChan:
 		logrus.Info("attempting to reconnect to amqp server after cancel")
-		ch.errorConnection <- errors.New(err)
+		ch.notifyError(errors.New(err))
+	}
+}
+
+func (ch *RabbitChannel) handleChannelClose(err *amqp.Error) {
+	if ch.closed.Load() {
+		return
+	}
+	if err != nil {
+		logrus.Info("attempting to reconnect to amqp server after channel close")
+		ch.notifyError(err)
+		return
+	}
+	if ch.conn != nil && ch.conn.IsClosed() {
+		logrus.Info("attempting to reconnect to amqp server after connection close")
+		ch.notifyError(amqp.ErrClosed)
+		return
+	}
+	logrus.Error("RabbitMQ: channel is closed unexpectedly")
+	ch.signalCancel()
+}
+
+func (ch *RabbitChannel) notifyError(err error) {
+	if ch.closed.Load() {
+		return
+	}
+	select {
+	case ch.errorConnection <- err:
+	case <-ch.reconnectDone:
+	}
+}
+
+func (ch *RabbitChannel) signalCancel() {
+	select {
+	case ch.cancel <- true:
+	default:
 	}
 }
 
 func (ch *RabbitChannel) reconnect() {
+	defer close(ch.reconnectDone)
 	for {
 		select {
 		case errorConnection, ok := <-ch.errorConnection:
-			if !ch.closed && ok && errorConnection != nil {
+			if !ch.closed.Load() && ok && errorConnection != nil {
 				if ch.reconnecting {
 					continue
 				}
@@ -572,19 +616,19 @@ func (ch *RabbitChannel) reconnect() {
 				logrus.Error(errors.Wrap(errorConnection, "RabbitMQ: service tries to reconnect"))
 				if err := ch.connect(); err != nil {
 					logrus.Error(err.Error())
-					ch.cancel <- true
+					ch.signalCancel()
 					return
 				}
 
 				err := ch.recoverConsumers()
 				if err != nil {
-					ch.cancel <- true
+					ch.signalCancel()
 					return
 				}
 				ch.reconnecting = false
 				ch.reconnectMutex.Unlock()
 			} else {
-				ch.cancel <- true
+				ch.signalCancel()
 				return
 			}
 		}
@@ -616,14 +660,30 @@ func (ch *RabbitChannel) listenQueue(
 	defer ch.waitGroup.Done()
 
 	ctx := context.WithValue(ch.ctx, key(routingKey), nil)
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	stopConsumer := func() {
+		stopOnce.Do(func() { close(stop) })
+	}
 
 	for {
 		select {
 		case delivery, ok := <-msgChannel:
-			if _, open := <-availableThreads; !open {
+			if !ok {
+				logrus.Debugf("listener %s.v%d: delivery channel is closed", routingKey, version)
 				return
 			}
-			go ch.processDelivery(delivery, ok, routingKey, version, callback, availableThreads)
+			select {
+			case <-availableThreads:
+			case <-stop:
+				return
+			case <-ctx.Done():
+				_ = ch.ShutDownConsumer(routingKey)
+				return
+			}
+			go ch.processDelivery(delivery, routingKey, version, callback, availableThreads, stopConsumer)
+		case <-stop:
+			return
 		case <-ctx.Done():
 			_ = ch.ShutDownConsumer(routingKey)
 			return
@@ -652,38 +712,15 @@ func (ch *RabbitChannel) Cancel() <-chan bool {
 
 func (ch *RabbitChannel) processDelivery(
 	delivery amqp.Delivery,
-	ok bool,
 	routingKey string,
 	version int,
 	callback MessageListener,
 	availableThreads chan bool,
+	stopConsumer func(),
 ) {
 	defer func() {
 		availableThreads <- true
 	}()
-	if !ok {
-		logrus.Debugf("channel for %s.v%d seems to be closed", routingKey, version)
-		ch.reconnectMutex.RLock()
-		defer ch.reconnectMutex.RUnlock()
-
-		ch.mu.RLock()
-		version = ch.consumers[routingKey].version
-		ch.mu.RUnlock()
-
-		if d, ok, err := ch.channel.Get(routingKey, false); err != nil {
-			logrus.Errorf("queue %s.v%d: %q", routingKey, version, err)
-			ch.cancel <- true
-		} else if ok {
-			if err := d.Nack(false, true); err != nil {
-				logrus.Error("looks like we have lost a delivery")
-				close(availableThreads)
-				ch.cancel <- true
-			}
-		}
-
-		logrus.Debugf("listener %s.v%d is back on track", routingKey, version)
-		return
-	}
 
 	// Extract a span context from message to link.
 	carrier := otelamqp.NewConsumerMessageCarrier(&delivery)
@@ -710,17 +747,29 @@ func (ch *RabbitChannel) processDelivery(
 			)
 		}
 		if err := delivery.Nack(false, requeue); err != nil {
-			err = errors.Wrap(err, "RabbitMQ: message nacking failed. Consumer is turned off")
-			span.RecordError(err)
-			logrus.WithField("queue", routingKey).Error(err)
-			close(availableThreads)
-			ch.cancel <- true
+			isClosed := errors.Is(err, amqp.ErrClosed)
+			if isClosed {
+				err = errors.Wrapf(err, "RabbitMQ: message nacking failed for queue %s.v%d", routingKey, version)
+				span.RecordError(err)
+				logrus.WithField("queue", routingKey).Warn(err)
+			} else {
+				err = errors.Wrapf(err, "RabbitMQ: message nacking failed for queue %s.v%d. Consumer is turned off", routingKey, version)
+				span.RecordError(err)
+				logrus.WithField("queue", routingKey).Error(err)
+				stopConsumer()
+				ch.signalCancel()
+			}
 		}
 	} else {
 		if err := delivery.Ack(false); err != nil {
+			isClosed := errors.Is(err, amqp.ErrClosed)
 			err = errors.Wrapf(err, "%s.v%d: acknowledger failed with an error", routingKey, version)
 			span.RecordError(err)
-			logrus.Error(err)
+			if isClosed {
+				logrus.WithField("queue", routingKey).Warn(err)
+			} else {
+				logrus.WithField("queue", routingKey).Error(err)
+			}
 		}
 		span.AddEvent("the delivery acknowledged")
 	}
